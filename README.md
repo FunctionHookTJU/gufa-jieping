@@ -72,3 +72,7 @@ python3 gufa.py 截图.png -s 歪头
 ## 别当真
 
 照片的 JPEG 里写着一行 `gufa-jieping: simulated photo of a screen`，转发几次可能会丢。玩笑归玩笑，请不要拿它冒充实拍证据。
+
+## 赞赏
+
+<img src="img/tip.png" width="240" alt="微信赞赏码">
