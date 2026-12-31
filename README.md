@@ -12,11 +12,13 @@
 
 碰到深色屏幕，还会顺手映出举着手机的拍照人：
 
-![深色代码屏幕里映出一个举着手机的人](img/code.jpg)
+![深色代码屏幕里映出举着手机挡脸拍照的人](img/code-mirror.jpg)
+
+倒影就是 [img/mirror.jpg](img/mirror.jpg) 这张照片：想换人，拿一张黑底、举着手机挡脸的照片盖掉它就行；删掉它，程序会退回原来手画的那位。
 
 ## 用法
 
-一个 Python 文件，需要 Python 3.9 以上。装完依赖就能开拍：
+一个 Python 文件（外加倒影用的 `img/mirror.jpg`，可留可删），需要 Python 3.9 以上。装完依赖就能开拍：
 
 ```bash
 pip install numpy "pillow>=10.1"

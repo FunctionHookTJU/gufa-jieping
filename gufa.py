@@ -53,6 +53,21 @@ def look(tex, u, v):
     return (tex[j, i] * (1 - a) + tex[j, i + 1] * a) * (1 - b) + (tex[j + 1, i] * (1 - a) + tex[j + 1, i + 1] * a) * b
 
 
+# the photographer's own picture, mirrored in the dark glass; swap the file and it is you in there
+SELFIE = Path(__file__).resolve().parent / "img" / "mirror.jpg"
+# where the subject sits in that picture, as fractions of its height and width
+SELFIE_SUBJECT = dict(top=.0825, bottom=.738, cx=.4942)    # from the crown to just below the hands
+
+
+@lru_cache(maxsize=1)
+def selfie():
+    """The picture of whoever holds the phone, as linear RGB, or None if there is no such file."""
+    if not SELFIE.exists():
+        return None
+    with Image.open(SELFIE) as im:
+        return linear(im.convert("RGB"))
+
+
 # ---- things in the room, in centimetres ----
 
 KEYS = [["esc"] + ["F%d" % i for i in range(1, 13)] + [""], list("`1234567890-=") + ["delete"], ["tab"] + list("QWERTYUIOP[]\\"), ["caps"] + list("ASDFGHJKL;'") + ["return"],
@@ -336,10 +351,9 @@ class Mirror:
     def __init__(self, dev, C, room, glow, rng, wide, roll):
         k, self.x0, self.y0 = self.K, -dev.w / 2 - 3, -dev.h / 2 - 3
         self.size = (int((dev.w + 6) * k), int((dev.h + 6) * k))
-        self.C, self.D, self.rng, self.roll = C, C[2], rng, roll
+        self.C, self.D, self.rng, self.roll, self.wh = C, C[2], rng, roll, (dev.w, dev.h)
         w, h = self.size
-        yy = np.linspace(0, 1, h, dtype=F32)[:, None, None]
-        self.im = np.broadcast_to(np.array([.62, .59, .54], F32) * room * (1.12 - .45 * yy), (h, w, 3)).copy()
+        self.im = np.zeros((h, w, 3), F32)
         self.paint(room, glow, wide)
         im = blur(self.im, (.095 if dev.lap else .22) * k)               # a laptop is glossy, a monitor is matt
         shift = int(.09 * k)
@@ -400,7 +414,14 @@ class Mirror:
         self.put(blur, colour, lambda d: d.polygon([self.at(x, y, z) for x, y in ((x0, y0), (x1, y0), (x1, y1), (x0, y1))], 255), add)
 
     def paint(self, room, glow, wide):
+        photo = selfie()
+        if photo is not None:
+            self.paint_photo(photo)
+            return
         r, skin = self.rng, np.array([.46, .31, .235], F32)
+        h, w = self.size[1], self.size[0]
+        yy = np.linspace(0, 1, h, dtype=F32)[:, None, None]
+        self.im[:] = np.broadcast_to(np.array([.62, .59, .54], F32) * room * (1.12 - .45 * yy), (h, w, 3))
         front = room * .95 + glow * .55                 # light falling on what faces the screen
         # ceiling with a lamp, a door or a window, a shelf
         self.quad(-900, -900, 900, -118, 230, .25, room * .80)
@@ -477,6 +498,17 @@ class Mirror:
         for x, y in ((0, 0), (0, 2.6), (2.3 * g, 1.3)):
             self.put(.02, np.array([.008, .008, .010], F32) * front, lambda d: self.disc(d, x, y, .72))
             self.put(.02, np.array([.25, .27, .34], F32) * front, lambda d: self.disc(d, x - .3, y - .3, .2), add=True)
+
+    def paint_photo(self, tex):
+        """Lay the photographer's picture on the glass: head, phone and hands fill the screen's height."""
+        th, tw = tex.shape[:2]
+        k = .94 * self.wh[1] / ((SELFIE_SUBJECT["bottom"] - SELFIE_SUBJECT["top"]) * th)      # centimetres per pixel
+        X, Y = np.meshgrid((np.arange(self.size[0], dtype=F32) + .5) / self.K + self.x0,
+                           (np.arange(self.size[1], dtype=F32) + .5) / self.K + self.y0)
+        c, s = math.cos(self.roll), math.sin(self.roll)    # whatever is in the hands tilts with the photo
+        mid = th * (SELFIE_SUBJECT["top"] + SELFIE_SUBJECT["bottom"]) / 2
+        self.im[:] = look(tex, ((X * c + Y * s) / k + tw * SELFIE_SUBJECT["cx"]).astype(F32),
+                          ((-X * s + Y * c) / k + mid).astype(F32))
 
     def __call__(self, X, Y):
         return look(self.im, (X - self.x0) * self.K, (Y - self.y0) * self.K)
