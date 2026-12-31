@@ -75,4 +75,8 @@ python3 gufa.py 截图.png -s 歪头
 
 ## 赞赏
 
+微信：
+
 <img src="img/tip.png" width="240" alt="微信赞赏码">
+
+海外：[Ko-fi](https://ko-fi.com/tenkoyuzuki)
