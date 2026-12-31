@@ -10,14 +10,14 @@
 
 深色屏幕会映出拍照的人：
 
-![深色屏幕里映出一个举着手机的人和一道灯光](img/code.jpg)
+![深色屏幕里映出一个举着手机的人](img/code.jpg)
 
 ## 用法
 
 一个 Python 文件，需要 Python 3.9 以上。
 
 ```bash
-pip install numpy pillow
+pip install numpy "pillow>=10.1"
 ```
 
 ```bash
@@ -39,6 +39,8 @@ python3 gufa.py
 python3 gufa.py 截图.png
 ```
 
+照片存在原图旁边，重名自动编号，不会盖掉已有的文件。宽 1200 以上、比例像显示器的图按整屏拍，别的只拍那一块；猜错了用 `--full` 或 `--area` 指定。
+
 Linux 只能这样用。
 
 ## 手法
@@ -55,7 +57,7 @@ python3 gufa.py 截图.png -s 歪头
 | 歪头 | 人躺着拍的 |
 | 转三手 | 缩小再压缩三遍 |
 
-`--thumb` 手指入镜，`-d 笔记本` 或 `-d 显示器` 指定电脑，`--seed 7` 每次拍出同一张。
+`--thumb` 手指入镜，`-d 笔记本` 或 `-d 显示器` 指定电脑，`--seed 7` 让同一张截图每次拍出来都一样。
 
 ## 彩纹
 

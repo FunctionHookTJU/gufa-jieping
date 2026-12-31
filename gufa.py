@@ -8,6 +8,7 @@ import argparse
 import ctypes
 import io
 import math
+import os
 import signal
 import subprocess
 import sys
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -46,7 +48,7 @@ def look(tex, u, v):
     h, w = tex.shape[:2]
     u, v = np.clip(u, 0, w - 1.001), np.clip(v, 0, h - 1.001)
     i, j = np.minimum(u.astype(np.int32), w - 2), np.minimum(v.astype(np.int32), h - 2)
-    a, b = (u - i)[..., None], (v - j)[..., None]
+    a, b = (u - i).astype(F32)[..., None], (v - j).astype(F32)[..., None]
     return (tex[j, i] * (1 - a) + tex[j, i + 1] * a) * (1 - b) + (tex[j + 1, i] * (1 - a) + tex[j + 1, i + 1] * a) * b
 
 
@@ -76,6 +78,9 @@ def blur(im, s):
     return a.reshape(im.shape)
 
 
+font = lru_cache(None)(ImageFont.load_default)
+
+
 def keyboard(width, depth, top, pitch, lap, metal, cap, ink, k=62):
     """A keyboard seen from above, as a picture with k pixels to the centimetre."""
     size, x0 = (int(width * k), int(depth * k)), (width - 14.5 * pitch) / 2
@@ -103,16 +108,29 @@ def keyboard(width, depth, top, pitch, lap, metal, cap, ink, k=62):
             d.ellipse([mx - r, my - r, mx + r, my + r], outline=dim(cap, 2.2), width=2)
         elif len(n) == 1:
             up = dict(zip("`1234567890-=[]\\;',./", "~!@#$%^&*()_+{}|:\"<>?")).get(n)
-            f = ImageFont.load_default(int((.40 if not up else .30) * k))
+            f = font(int((.40 if not up else .30) * k))
             d.text((mx, my + (.24 * k if up else 0)), n, ink, font=f, anchor="mm")
             if up:
                 d.text((mx, my - .26 * k), up, ink, font=f, anchor="mm")
         else:
-            small = ImageFont.load_default(int(.22 * k))
+            small = font(int(.22 * k))
             d.text((mx, b[3] - .10 * k) if h < pitch else (b[0] + .15 * k, b[3] - .16 * k), n, ink, font=small, anchor="ms" if h < pitch else "ls")
     if lap:
         d.rounded_rectangle([(width / 2 - 6.4) * k, (y + .7) * k, (width / 2 + 6.4) * k, (depth - .5) * k], .5 * k, fill=dim(metal, .98), outline=dim(metal, .66), width=2)
-    return linear(im), k
+    pic, rng = linear(im), np.random.default_rng(4)     # always the same keyboard
+    for n, h, b in caps:
+        x0, y0, x1, y1 = (int(v) for v in b)
+        x1, y1 = min(x1, size[0]), min(y1, size[1])
+        y, x = np.mgrid[0:max(0, y1 - y0), 0:max(0, x1 - x0)].astype(F32)
+        if x.size:
+            x, y = x / k - rng.uniform(.4, .6) * (x1 - x0) / k, y / k - rng.uniform(.4, .6) * h
+            dish = 1 + rng.uniform(-.10, .10) + .22 * y / h + rng.uniform(-.06, .06) * x
+            used = rng.uniform(.3, 1) * (1 if n in tuple(" EASDTNIOL") + ("return", "delete", "cmd") else .25)
+            shine = used * np.exp(-(x / rng.uniform(.38, .6)) ** 2 - (y / rng.uniform(.34, .5)) ** 2)      # rubbed smooth by fingers
+            pic[y0:y1, x0:x1] = pic[y0:y1, x0:x1] * dish[..., None] + (.022 * shine)[..., None]
+    dust = rng.random(pic.shape[:2], F32) > .9993
+    pic += (blur(dust.astype(F32), 1.1) * .5)[..., None]
+    return pic.astype(F32), k
 
 
 def noise(rng, h, w, k):
@@ -146,10 +164,12 @@ def box(x, y, hx, hy, r):
 class Device:
     """The screen is the plane z = 0, x to the right, y down, z towards the viewer."""
 
-    def __init__(self, kind, aspect, rng):
+    def __init__(self, kind, aspect, rng, bare=False):
         self.kind, self.lap = kind, kind == "笔记本"
         self.w = 30.4 if self.lap else 53.
         self.h = self.w / aspect
+        if bare:                                        # nothing of the rest will show
+            return
         self.desk, self.dk = wood(rng)
         self.wall, self.wk = paint(rng)
         self.tint = np.array([[.50, .47, .42], [.46, .47, .47], [.41, .46, .48], [.56, .55, .52]][rng.integers(4)], F32)
@@ -320,7 +340,7 @@ class Mirror:
         yy = np.linspace(0, 1, h, dtype=F32)[:, None, None]
         self.im = np.broadcast_to(np.array([.62, .59, .54], F32) * room * (1.12 - .45 * yy), (h, w, 3)).copy()
         self.paint(room, glow, wide)
-        im = blur(self.im, (.075 if dev.lap else .22) * k)               # a laptop is glossy, a monitor is matt
+        im = blur(self.im, (.095 if dev.lap else .22) * k)               # a laptop is glossy, a monitor is matt
         shift = int(.09 * k)
         im = .74 * im + .26 * np.roll(im, (shift, shift // 2), (0, 1))      # front and back of the glass
         self.im = (im * (.060 if dev.lap else .042) + (0 if dev.lap else .010) * room).astype(F32)
@@ -340,6 +360,17 @@ class Mirror:
     def put(self, blur, colour, draw, add=False):
         m = self.mask(blur, draw)
         self.im = self.im + m * colour if add else self.im * (1 - m) + m * colour
+
+    def round_light(self, x, y, a, b, z, room, glow):
+        """Light on an egg of half-width a and half-height b: the lamp is above, the screen in front and a little below."""
+        (u0, v0), (u1, v1) = self.at(x, y, z), self.at(x + a, y + b, z)
+        v, u = np.mgrid[0:self.size[1], 0:self.size[0]].astype(F32) * 2
+        u, v = (u - F32(u0)) / F32(u1 - u0), (v - F32(v0)) / F32(v1 - v0)
+        far = np.maximum(np.sqrt(u * u + v * v), 1e-3)
+        u, v = u / np.maximum(far, 1), v / np.maximum(far, 1)
+        out = np.sqrt(np.maximum(1 - u * u - v * v, 0))
+        above, front = np.clip(.45 * out - .75 * v + .30 * self.lamp * u, 0, 1), np.clip(.92 * out + .30 * v, 0, 1)
+        return room * (.42 + 1.15 * above)[..., None] + glow * (.10 + .70 * front)[..., None]
 
     def shape(self, pts, z, blur, colour, line=0):
         def draw(d):
@@ -373,6 +404,7 @@ class Mirror:
         # ceiling with a lamp, a door or a window, a shelf
         self.quad(-900, -900, 900, -118, 230, .25, room * .80)
         lx = r.uniform(-95, 95)
+        self.lamp = lx / 95
         self.quad(lx - 48, -168, lx + 48, -140, 150, .16, np.array([13., 12.6, 11.6], F32) * room / room.mean() * .22)
         side = r.choice([-1, 1])
         if r.random() < .5:
@@ -397,39 +429,50 @@ class Mirror:
         P = lambda pts: [(hx + x - (y - 12) * tilt * (y < 12), hy + y + x * tilt * (y < 12)) for x, y in pts]
         both = lambda pts: P(pts + [(-x, y) for x, y in reversed(pts)])
         # body, then neck and head, then arms in front
-        self.shape(both([(6, 13.5), (13, 17.5), (20, 20.5), (24, 27), (24, 42), (22, 80)]), hz + 8, .10, cloth * front)
+        body, face = self.round_light(hx, hy + 48, 27, 34, hz + 8, room, glow), self.round_light(hx, hy - 1, 9.2, 13.5, hz, room, glow)
+        strands = np.asarray(Image.fromarray(r.normal(1, .38, (5, self.size[0] // 5)).astype(F32)).resize(self.size, Image.BICUBIC))[..., None]
+        self.shape(both([(6, 13.5), (13, 17.5), (20, 20.5), (24, 27), (24, 42), (22, 80)]), hz + 8, .10, cloth * body)
         self.shape(both([(4.5, 14), (8.5, 16.5), (6, 22), (1, 25)]), hz + 7, .10, cloth * front * .6)
-        self.shape(both([(5.2, 5), (5.4, 13), (7, 17), (2, 21)]), hz + 4, .07, skin * front * .55)
+        self.shape(both([(5.2, 5), (5.4, 13), (7, 17), (2, 21)]), hz + 4, .10, skin * face * .42)
         hair, long = np.array([.022, .018, .016], F32), r.random() < .4
         if long:
-            self.shape(both([(1.5, -14), (6.5, -12.5), (9.4, -6), (10, 4), (10.8, 15), (8, 21), (4.5, 20)]), hz + 4, .07, hair * front)
-        self.shape(both([(1.6, 11.2), (4.6, 9), (6.6, 4), (7.6, 1.4), (8.5, -1), (8.2, -3.6), (7.3, -4.5), (7.2, -9), (3.5, -12.6)]), hz, .05, skin * front * .80)
-        self.shape(both([(1.6, 10.6), (4.4, 8), (5.9, 3), (6.2, -3), (5.2, -7.6)]), hz - 3, .22, skin * front * 1.06)
+            self.shape(both([(1.5, -14), (6.5, -12.5), (9.4, -6), (10, 4), (10.8, 15), (8, 21), (4.5, 20)]), hz + 4, .07, hair * face * strands)
+        self.shape(both([(1.6, 11.2), (4.6, 9), (6.6, 4), (7.6, 1.4), (8.5, -1), (8.2, -3.6), (7.3, -4.5), (7.2, -9), (3.5, -12.6)]), hz, .06, skin * face)
+        for s in (-1, 1):                                # cheeks, and the shade beside the nose and under the lip
+            self.shape(P([(s * 1.9, 1), (s * 4.6, .2), (s * 5.2, 2.6), (s * 3, 4.4)]), hz - 3, .16, skin * face * 1.13)
+            self.shape(P([(s * .9, -1.5), (s * 1.7, 1.5), (s * 1.9, 3.4), (s * 1.1, 3.2)]), hz - 4, .10, skin * face * .84)
+        self.shape(P([(-1.9, 7.9), (0, 7.5), (1.9, 7.9), (0, 8.6)]), hz - 4, .12, skin * face * .82)
         fringe = [(7.7, -2.5), (6.5, -5.8), (3.5, -7.2 if not long else -6), (.5, -6.4), (-3, -7.6), (-6.4, -5.6), (-7.7, -2.5), (-8.1, -8), (-5.6, -12.6), (0, -14.2), (5.6, -12.8), (8.1, -8)]
-        self.shape(P(fringe), hz - 1, .06, hair * front)
+        fringe = [(x + r.uniform(-.45, .45), y + r.uniform(-.7, .7) * (y > -8)) for x, y in fringe]
+        self.shape(P(fringe), hz - 1, .09, hair * face * strands * 1.15)
         for s in (-1, 1):
-            self.shape(P([(s * 1.4, -1.6), (s * 3.2, -2.5), (s * 5, -1.5), (s * 3.2, -.2)]), hz - 4, .11, skin * front * .55)
-            self.shape(P([(s * 1.3, -3.1), (s * 3.3, -3.9), (s * 5.3, -2.9), (s * 3.3, -3.1)]), hz - 4, .05, hair * front * 2)
-        self.shape(P([(-1.5, 3), (0, 2.2), (1.5, 3), (0, 3.7)]), hz - 5, .12, skin * front * .8)
-        self.shape(P([(-2.4, 6.2), (0, 5.8), (2.4, 6.2), (0, 6.7)]), hz - 4, .09, skin * front * np.array([.85, .62, .60], F32))
+            self.shape(P([(s * 1.4, -1.6), (s * 3.2, -2.5), (s * 5, -1.5), (s * 3.2, -.2)]), hz - 4, .14, skin * face * .62)
+            self.shape(P([(s * 1.3, -3.1), (s * 3.3, -3.9), (s * 5.3, -2.9), (s * 3.3, -3.1)]), hz - 4, .09, hair * face * 3.4)
+        self.shape(P([(-1.5, 3), (0, 2.2), (1.5, 3), (0, 3.7)]), hz - 5, .13, skin * face * .78)
+        self.shape(P([(-2.4, 6.2), (0, 5.8), (2.4, 6.2), (0, 6.7)]), hz - 4, .12, skin * face * np.array([.80, .62, .60], F32))
         if r.random() < .55:                             # glasses, with the screen in them
             for s in (-1, 1):
                 rim = [(s * 1.1, -2.4), (s * 3.2, -2.7), (s * 5.5, -2.5), (s * 5.7, -.9), (s * 4.9, .9), (s * 2.9, 1.1), (s * 1.4, .5)]
-                self.shape(P(rim), hz - 5, .06, skin * front * .8 + glow * .06)
+                self.shape(P(rim), hz - 5, .06, skin * face * .8 + glow * .05)
                 self.shape(P(rim), hz - 5, .03, hair * front, line=.32)
             self.limb([(hx - 1.2, hy - 1.7, hz - 5, .16), (hx + 1.2, hy - 1.7, hz - 5, .16)], .03, hair * front)
+        low = {s: r.uniform(-.9, 1.3) for s in (-1, 1)}
         for s in (-1, 1):
-            grip = (max(px) if s > 0 else min(px), sum(py) / 2 + (0 if wide else 4))
-            self.limb([(hx + s * 20, hy + 26, hz + 5, 5.6), (hx + s * 26, hy + 40, 14, 5), (grip[0] + s * 7, grip[1] + 10, 6, 3.6)], .08, cloth * front * 1.12)
+            grip = (max(px) if s > 0 else min(px), sum(py) / 2 + (0 if wide else 4) + low[s])
+            self.limb([(hx + s * 20, hy + 26, hz + 5, 5.6), (hx + s * (26 + low[s] * 2), hy + 40 + low[s] * 2, 14, 5), (grip[0] + s * 7, grip[1] + 10, 6, 3.6)], .08, cloth * body * 1.3)
             self.limb([(grip[0] + s * 6.4, grip[1] + 9, 6, 2.9), (grip[0] + s * 2.6, grip[1] + 2.5, 2, 3.4)], .06, skin * front * .95)
         phone = [(x + 1.05 * math.cos(q), y + 1.05 * math.sin(q)) for x, y, a0 in ((px[1] - 1.05, py[1] - 1.05, 0), (px[0] + 1.05, py[1] - 1.05, 1), (px[0] + 1.05, py[0] + 1.05, 2), (px[1] - 1.05, py[0] + 1.05, 3)) for q in np.linspace(a0, a0 + 1, 7) * math.pi / 2]
         back = np.array(r.choice([[.62, .62, .64], [.70, .64, .55], [.42, .52, .62], [.10, .10, .11]]), F32)
         self.put(.03, back * front, lambda d: d.polygon([self.at(x, y) for x, y in phone], 255))
         for s in (-1, 1):                                # fingers round its back
             ex = max(px) if s > 0 else min(px)
+            slope = r.uniform(-.22, .22)
             for i in range(4 if wide else 3):
-                y = py[0] + (1.6 + 1.55 * i if wide else 6.5 + 1.7 * i)
-                self.limb([(ex + s * 1.2, y + .5, 0, .85), (ex - s * (2.7 - .35 * abs(i - 1)) * (1 if wide else .7), y, -1, .72)], .035, skin * front * (1.05 - .07 * i))
+                y = py[0] + (1.3 + 1.5 * i if wide else 6.5 + 1.7 * i) + low[s] * .7
+                reach = (2.7 - .35 * abs(i - 1)) * (1 if wide else .7) * r.uniform(.8, 1.2)
+                joint, tip = (ex - s * reach * .45, y + .15 + slope * .5, -.9, .80), (ex - s * reach, y + slope * 1.6, -.6, .66)
+                self.limb([(ex + s * .3, y + .75, 0, .8), (joint[0], joint[1] + .45, 0, .8), (tip[0], tip[1] + .4, 0, .66)], .09, back * front * .45)      # the shade it casts
+                self.limb([(ex + s * 1.3, y + .6, 0, .9), joint, tip], .045, skin * front * (1.0 - .09 * i))
         for x, y in ((0, 0), (0, 2.6), (2.3 * g, 1.3)):
             self.put(.02, np.array([.008, .008, .010], F32) * front, lambda d: self.disc(d, x, y, .72))
             self.put(.02, np.array([.25, .27, .34], F32) * front, lambda d: self.disc(d, x - .3, y - .3, .2), add=True)
@@ -476,6 +519,7 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
     s, rng = STYLES[style], np.random.default_rng(seed)
     image = opaque(image)
     bare = not (is_whole(image) if whole is None else whole)                    # part of a screen: nothing but that part
+    bare = bare or min(image.size) < 100 or not .4 < image.width / image.height < 4         # nor is there a screen of such a shape
     k = min(1, 1920 / image.width, 1920 / image.height)
     if bare:                                                                  # a small part is shown by finer pixels
         k = max(k, min(4, 1300 / max(image.size)))
@@ -483,9 +527,9 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
     screen = linear(image.resize((pw, ph), Image.LANCZOS) if k != 1 else image)
     aspect = pw / ph
     lap = rng.random() < .65 and (bare or 1.3 < aspect < 1.9)
-    dev = Device(device or ("笔记本" if lap else "显示器"), 1.6 if bare else aspect, rng)
+    dev = Device(device or ("笔记本" if lap else "显示器"), 1.6 if bare else aspect, rng, bare)
     if bare:
-        dev.w, dev.h = dev.w * image.width / max(1920, *image.size), dev.w * image.height / max(1920, *image.size)
+        dev.w, dev.h = (dev.w * v / k / max(1920, *image.size) for v in (pw, ph))
         m = max(24, int(.12 * max(pw, ph)))                                   # past the edge there is more of the same colour
         whole_, screen = screen, np.empty((ph + 2 * m, pw + 2 * m, 3), F32)
         screen[:] = np.median(np.concatenate([whole_[0], whole_[-1], whole_[:, 0], whole_[:, -1]]), 0)
@@ -525,7 +569,7 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
         k = 2400 / long
         pw, ph, long = round(pw * k), round(ph * k), 2400
         screen = linear(image.resize((pw, ph), Image.LANCZOS))
-    W, H = (int(v / max(fw, fh) * long) // 4 * 4 for v in (fw, fh))
+    W, H = (max(4, int(v / max(fw, fh) * long) // 4 * 4) for v in (fw, fh))
     F = .8 * max(W, H)
     if D < 16:                                                                # a phone cannot focus any closer, so it zooms in
         F, D = F * 16 / D, 16.
@@ -547,6 +591,8 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
     path = rng.permutation(n) / n - .5
     sx, sy = shake * (math.cos(turnby) * path + math.sin(turnby) * bend * (path ** 2 - .08)), shake * (math.sin(turnby) * path - math.cos(turnby) * bend * (path ** 2 - .08))
     dx, dy = (np.arange(n) % N + .5) / N - .5 + psf.real + sx, (np.arange(n) // N + .5) / N - .5 + psf.imag + sy
+
+    order = np.argsort(path)
 
     def rays(x, y):
         x, y = x - W / 2, y - H / 2
@@ -582,36 +628,56 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
         light *= (3 / (.76 * .84) / n * slant ** 1.3)[..., None]
         cover = cover / n if not bare else cover + 1
         seen = mirror(X, Y)
+        if shake > 2:                                                         # the reflection is smeared along with the rest
+            for o in range(8):
+                X, Y = on_screen(xx + F32(sx[order[o * n // 8]]), yy + F32(sy[order[o * n // 8]]))
+                seen = seen * F32(o / (o + 1)) + mirror(X, Y) * F32(1 / (o + 1))
+            X, Y = on_screen(xx, yy)
         if lamp:
             lx, ly, size, tilt, power = lamp
             a, b = (X - lx) * math.cos(tilt) + (Y - ly) * math.sin(tilt), (Y - ly) * math.cos(tilt) - (X - lx) * math.sin(tilt)
-            seen = seen + (power * np.exp(-(a / size) ** 2 - (b / size * 3.4) ** 2))[..., None] * np.array([.95, 1, 1.05], F32)
+            e, soft = box(a, b, size * .85, size * .17, size * .10) / size, .12 if dev.lap else .18
+            seen = seen + (power * (.62 * smooth(-e, -soft, soft) + .38 * np.exp(-np.maximum(e, 0) / .22)))[..., None] * np.array([.95, 1, 1.05], F32)
         return light + seen * cover[..., None], cover
-    with ThreadPoolExecutor() as pool:
+    with ThreadPoolExecutor(min(12, os.cpu_count() or 4)) as pool:
         light, cover = (np.concatenate(v) for v in zip(*pool.map(strip, range(0, H, 64))))
         if not bare:
             # the rest has no fine grid to it, so fewer rays do; what is out of focus is blurred by its distance
-            def around(y0):
-                yy, xx = np.mgrid[y0:min(y0 + 64, H), 0:W].astype(F32)
-                body, solid, back, deep = 0, 0, 0, 0
+            left = np.nonzero(cover < 1)                                      # the screen itself has been done
+
+            def around(at):
+                yy, xx = (v[at:at + 60000] for v in left)
+                body, solid, back, deep = np.zeros((yy.size, 3), F32), np.zeros(yy.size, F32), np.zeros((yy.size, 3), F32), np.full(yy.size, D, F32)
+                x0, y1 = xx.astype(F32), yy.astype(F32)
                 spots = [(i / 7 - .5, .25 + .5 * (i % 2), .25 + .5 * (i // 2 % 2)) for i in range(8)] if shake > 4 else [(0, x, y) for x in (.25, .75) for y in (.25, .75)]
+                n, rest = len(spots), []
                 for p, ox, oy in spots:
-                    x, y = rays(xx + F32(ox + math.cos(turnby) * shake * p), yy + F32(oy + math.sin(turnby) * shake * p))
+                    x, y = rays(x0 + F32(ox + math.cos(turnby) * shake * p), y1 + F32(oy + math.sin(turnby) * shake * p))
                     d = ahead + x[..., None] * right + y[..., None] * down
-                    X, Y = on_screen(xx + F32(ox), yy + F32(oy))
+                    X, Y = on_screen(x0 + F32(ox), y1 + F32(oy))
                     c, hit = dev.housing(C, d, room, mean, mirror(X, Y))
-                    b, z = dev.room(C, d, room, mean)
-                    body, solid, back, deep = body + c * hit[..., None], solid + hit, back + b, deep + z
-                n = len(spots)
-                return body / n, solid / n, back / n, deep / n
-            body, solid, back, deep = (np.concatenate(v).astype(F32) for v in zip(*pool.map(around, range(0, H, 64))))
+                    body, solid = body + c * hit[..., None], solid + hit
+                    rest.append(d)
+                free = solid < n                                              # and nothing shows behind the housing
+                if free.any():
+                    seen = [dev.room(C, d[free], room, mean) for d in rest]
+                    back[free], deep[free] = sum(b for b, _ in seen) / n, sum(z for _, z in seen) / n
+                return body / n, solid / n, back, deep
+            found = zip(*pool.map(around, range(0, left[0].size, 60000)))
+            body, solid, back, deep = (np.full((H, W) + e, v, F32) for e, v in (((3,), 0), ((), 1), ((3,), 0), ((), D)))
+            for whole_, a in zip((body, solid, back, deep), found):
+                whole_[left] = np.concatenate(a)
+            steps, open_ = [0, 1.5, 3, 6, 12, 24], (1 - solid)[..., None]
+
+            both = np.concatenate([back * open_, open_], 2)
+
+            def soft(q):
+                v = blur(both, q)
+                v[..., :3] /= np.maximum(v[..., 3:], 1e-3)
+                return v[..., :3]
+            layers = [back, *pool.map(soft, steps[1:])]
     if not bare:
-        open_ = (1 - solid)[..., None]
         wide = .36 / 4 * np.abs(deep - D) / deep * F / D * 1.15              # aperture .36 cm across
-        layers, steps = [back], [0, 1.5, 3, 6, 12, 24]
-        for q in steps[1:]:
-            v = blur(np.concatenate([back * open_, open_], 2), q)
-            layers.append(v[..., :3] / np.maximum(v[..., 3:], 1e-3))
         mixed = np.zeros_like(back)
         for i, q in enumerate(steps):
             lo, hi = steps[max(i - 1, 0)], steps[min(i + 1, 5)]
@@ -620,29 +686,33 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
         light += (body + mixed * open_) * (1 - cover)[..., None]
         small = light.reshape(H // 4, 4, W // 4, 4, 3).mean((1, 3))
         spill = sum(blur(small, q * W / 2000 / 4) * v for q, v in ((11, .035), (45, .030), (150, .022)))
-        del body, solid, back, deep, layers, mixed, open_, wide, v
+        del body, solid, back, deep, layers, mixed, open_, wide, both
         light = light * .913 + np.repeat(np.repeat(spill, 4, 0), 4, 1)           # stray light in a smudged lens
     yy, xx = np.mgrid[0:H, 0:W].astype(F32)
     L = max(W, H)
     x, y = (xx - W / 2) / L, (yy - H / 2) / L
     if thumb:
-        q = np.clip(((x - W / L / 2 - .06) * -.10 + (y - H / L / 2 - .03) * -.09) / .0181, 0, 1)
-        e = np.hypot(x - W / L / 2 - .06 + .105 * q, y - H / L / 2 - .03 + .085 * q) - .075
-        tip = 1 / (1 + np.exp(np.clip(e / .008, -30, 30)))[..., None]
-        light = light * (1 - tip) + tip * np.array([.42, .20, .13], F32) * (.55 + np.clip(-e / .075, 0, 1))[..., None] * (room.mean() + .3 * mean.mean()) * 2
+        way, inn, fat, soft = rng.uniform(.35, 1.1), rng.uniform(.10, .16), rng.uniform(.065, .085), rng.uniform(.008, .014)
+        fx, fy = x - W / L / 2 - .06, y - H / L / 2 - rng.uniform(-.06, .03)
+        q = np.clip(-(fx * math.cos(way) + fy * math.sin(way)) / inn, 0, 1)
+        e = np.hypot(fx + inn * q * math.cos(way), fy + inn * q * math.sin(way)) - fat * (1 - .16 * q * q)
+        tip = 1 / (1 + np.exp(np.clip(e / soft, -30, 30)))[..., None]
+        light = light * (1 - tip) + tip * np.array([.42, .20, .13], F32) * (.45 + np.clip(-e / .075, 0, 1) + 3 * np.clip(-fy, -.05, .15))[..., None] * (room.mean() + .3 * mean.mean()) * 2
     light *= gain * (1 - .55 * (x * x + y * y))[..., None]
     # one colour per photosite, noise, then the missing two are filled in
     red, blue = np.zeros((H, W), F32), np.zeros((H, W), F32)
     red[0::2, 0::2] = blue[1::2, 1::2] = 1
-    cfa = np.stack([red, 1 - red - blue, blue], 2)
-    raw = np.clip((light * cfa).sum(2), 0, 1.15)
+    raw = light[..., 1].copy()
+    raw[0::2, 0::2], raw[1::2, 1::2] = light[0::2, 0::2, 0], light[1::2, 1::2, 2]
+    del light, x, y
+    raw = np.clip(raw, 0, 1.15)
     raw += rng.standard_normal(raw.shape, F32) * np.sqrt(raw * .0007 * gain + .000014 * gain * gain)
 
     def spread(a):
         a = np.pad(a, 1, mode="reflect")
         a = a[:-2] + 2 * a[1:-1] + a[2:]
         return a[:, :-2] + 2 * a[:, 1:-1] + a[:, 2:]
-    rgb = np.stack([spread(raw * cfa[..., c]) / spread(cfa[..., c]) for c in range(3)], 2)
+    rgb = np.stack([spread(raw * a) / spread(a) for a in (red, 1 - red - blue, blue)], 2)
     rgb = np.clip(rgb, 0, None)
     rgb = np.where(rgb > .85, .85 + .15 * (1 - np.exp(-(rgb - .85) / .15)), rgb)      # highlights roll off
     lit, fix = rgb[::4, ::4][cover[::4, ::4] > .99], np.ones(3, F32)
@@ -653,6 +723,10 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
         cast = np.minimum(lit * fix, 1).mean(0) / (seen + .02)
         fix *= np.clip(cast[1] / cast, .8, 1.25)
     rgb = rgb * fix * np.array([rng.uniform(.93, .99), 1, rng.uniform(1.01, 1.08)], F32)
+    grey = rgb @ np.array([.3, .59, .11], F32)
+    calm = (.65 * (1 - smooth(blur(grey, 2.5), .02, .10)))[..., None]
+    tint = rgb - grey[..., None]
+    rgb = grey[..., None] + tint * (1 - calm) + blur(tint, .95) * calm
     v = srgb(rgb)
     v = np.clip(v + .12 * v * (1 - v) * (2 * v - .9), 0, 1)                   # phones like contrast, and colour
     grey = v.mean(2, keepdims=True)
@@ -662,7 +736,8 @@ def shoot(image, style="稳拍", device=None, thumb=False, seed=None, whole=None
         k = 1000 / max(photo.size)
         photo = photo.resize((round(photo.width * k), round(photo.height * k)), Image.BICUBIC)
     for i in range(s.get("copies", 0)):                                       # each hand it passes through shrinks it and saves it again
-        photo = Image.open(io.BytesIO(jpeg(photo.resize([max(1, int(v * .72)) for v in photo.size], Image.BILINEAR), 52 - 12 * i)))
+        shrink = rng.uniform(.66, .78)
+        photo = Image.open(io.BytesIO(jpeg(photo.resize([max(1, int(v * shrink)) for v in photo.size], Image.BILINEAR), int(rng.integers(48, 58)) - 12 * i)))
     return photo, dict(style=style, device="" if bare else dev.kind, roll=float(roll), yaw=float(yaw), pitch=float(pitch), shake=float(shake), size=photo.size)
 
 
@@ -684,6 +759,8 @@ def under_mouse(cg):
     cg.CGDisplayBounds.restype, cg.CGDisplayBounds.argtypes = Rect, [ctypes.c_uint32]
     cg.CGGetDisplaysWithPoint.argtypes = [Point, ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
     event, found, n = cg.CGEventCreate(None), ctypes.c_uint32(), ctypes.c_uint32()
+    if not event:
+        return ["-m"]
     where = cg.CGEventGetLocation(event)
     cf.CFRelease.argtypes = [ctypes.c_void_p]
     cf.CFRelease(event)
@@ -705,8 +782,12 @@ def grab(area):
             f = Path(d, "s.png")
             if area:
                 cg.CGEventSourceFlagsState.restype = ctypes.c_uint64
-                while cg.CGEventSourceFlagsState(0) & 0x40000:                # with Control held it would go to the clipboard instead
+                for _ in range(300):
+                    if not cg.CGEventSourceFlagsState(0) & 0x40000:           # with Control held it would go to the clipboard instead
+                        break
                     time.sleep(.03)
+                else:
+                    raise RuntimeError("Control 一直按着")
             subprocess.run(["screencapture", *(["-i", "-o"] if area else ["-C", *under_mouse(cg)]), str(f)], check=False)
             if not f.exists():
                 return None
@@ -715,25 +796,41 @@ def grab(area):
                 return im
     if not WINDOWS:
         raise RuntimeError("Linux 上请先截好图，再运行 gufa.py 图片")
+    from ctypes import wintypes
+    u = ctypes.windll.user32
     if not area:
+        class Info(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("all", wintypes.RECT), ("work", wintypes.RECT), ("flags", wintypes.DWORD)]
+        at, info = wintypes.POINT(), Info(ctypes.sizeof(Info))
+        u.MonitorFromPoint.restype, u.MonitorFromPoint.argtypes = ctypes.c_void_p, [wintypes.POINT, wintypes.DWORD]
+        u.GetMonitorInfoW.argtypes = [ctypes.c_void_p, ctypes.POINTER(Info)]
+        if u.GetCursorPos(ctypes.byref(at)) and u.GetMonitorInfoW(u.MonitorFromPoint(at, 2), ctypes.byref(info)):
+            b = info.all
+            return ImageGrab.grab((b.left, b.top, b.right, b.bottom), all_screens=True)
         return ImageGrab.grab()
-    count = ctypes.windll.user32.GetClipboardSequenceNumber
+    count = u.GetClipboardSequenceNumber
     before = count()
     subprocess.run(["explorer.exe", "ms-screenclip:"], check=False)          # the system's own selection, it ends up on the clipboard
     for _ in range(150):
         time.sleep(.2)
         if count() != before:
+            before = count()
             time.sleep(.2)
-            im = ImageGrab.grabclipboard()
-            return im if isinstance(im, Image.Image) else None
-    return None
+            try:
+                im = ImageGrab.grabclipboard()
+            except OSError:                                                   # still being written
+                before = None
+                continue
+            if isinstance(im, Image.Image):                                   # anything else is some other program's
+                return im
+    raise RuntimeError("30 秒没等到截图")
 
 
 def copy(photo, path):
     if MAC:
         with tempfile.TemporaryDirectory() as d:
             photo.save(Path(d, "p.tiff"))
-            subprocess.run(["osascript", "-e", COPY, str(path), str(Path(d, "p.tiff"))], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(["osascript", "-e", COPY, str(path), str(Path(d, "p.tiff"))], check=True, timeout=20, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     elif WINDOWS:
         f = io.BytesIO()
         photo.save(f, "BMP")
@@ -746,26 +843,34 @@ def copy(photo, path):
         u.CreateWindowExW.restype = u.SetClipboardData.restype = ctypes.c_void_p
         u.CreateWindowExW.argtypes = [ctypes.c_uint, ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_uint] + [ctypes.c_int] * 4 + [ctypes.c_void_p] * 4
         u.OpenClipboard.argtypes = u.DestroyWindow.argtypes = [ctypes.c_void_p]
+        k.GlobalFree.restype = ctypes.c_void_p
+        h = k.GlobalAlloc(2, len(dib))                                       # have the picture ready before emptying the clipboard
+        at = h and k.GlobalLock(h)
+        if not at:
+            k.GlobalFree(h)
+            raise RuntimeError("内存不够")
+        ctypes.memmove(at, dib, len(dib))
+        k.GlobalUnlock(h)
         owner = u.CreateWindowExW(0, "STATIC", "", 0, 0, 0, 0, 0, None, None, None, None)     # the clipboard wants an owner
         try:
             for _ in range(20):
-                if u.OpenClipboard(owner):
+                if owner and u.OpenClipboard(owner):
                     break
                 time.sleep(.05)
             else:
                 raise RuntimeError("剪贴板被别的程序占着")
             try:
-                u.EmptyClipboard()
-                h = k.GlobalAlloc(2, len(dib))
-                ctypes.memmove(k.GlobalLock(h), dib, len(dib))
-                k.GlobalUnlock(h)
-                if not u.SetClipboardData(8, h):
-                    k.GlobalFree(h)
+                if u.EmptyClipboard() and u.SetClipboardData(8, h):
+                    h = None                                                 # it belongs to the system now
+                else:
                     raise RuntimeError("剪贴板写不进去")
             finally:
                 u.CloseClipboard()
         finally:
-            u.DestroyWindow(owner)
+            if h:
+                k.GlobalFree(h)
+            if owner:
+                u.DestroyWindow(owner)
 
 
 COPY = """on run {j, t}
@@ -773,10 +878,35 @@ set the clipboard to {JPEG picture:(read (POSIX file j) as JPEG picture), TIFF p
 end run"""
 
 
+def save(photo, path):
+    """Write it whole or not at all, and never over something that is there already."""
+    data, first, n = jpeg(photo), Path(path), 1
+    path = first
+    while True:
+        try:
+            path.open("xb").close()                                           # the name is ours from here on
+            break
+        except FileExistsError:
+            n += 1
+            path = first.with_name("%s %d%s" % (first.stem, n, first.suffix))
+    part = path.with_name(".%s.%d" % (path.name, os.getpid()))
+    try:
+        part.write_bytes(data)
+        part.replace(path)
+    except BaseException:
+        for f in (part, path):
+            if f.exists():
+                f.unlink()
+        raise
+    return path
+
+
 def take(area, options):
+    """Returns whether there is a photo."""
     im = grab(area)
     if im is None:
-        return print("没拍")
+        print("没拍", flush=True)
+        return False
     photo, info = shoot(im, options.style, options.device, options.thumb, options.seed, not area)
     if options.o:
         path = Path(options.o).with_suffix(".jpg")
@@ -784,24 +914,69 @@ def take(area, options):
         folder = Path.home() / "Pictures" / "古法截屏"
         folder.mkdir(parents=True, exist_ok=True)
         path = folder / time.strftime("%Y-%m-%d %H.%M.%S.jpg")
-    path.write_bytes(jpeg(photo))
+    path = save(photo, path)
     try:
         copy(photo, path)
         done = "已复制"
-    except (OSError, RuntimeError, subprocess.SubprocessError):
-        done = "没复制成"
+    except (OSError, RuntimeError, subprocess.SubprocessError) as e:
+        done = "没复制成（%s）" % (e if isinstance(e, RuntimeError) else type(e).__name__)
     print("%s  歪 %.1f°  偏 %.1f°  %s  %s" % (info["style"], abs(info["roll"]), abs(info["yaw"]), done, path), flush=True)
+    return True
+
+
+def on_leave(busy):
+    """Ctrl+C lets the photo in hand be finished; a second one does not wait."""
+    def finish():
+        busy.acquire()
+        os._exit(0)
+
+    def first():
+        waiting = busy.locked()
+        threading.Thread(target=finish, daemon=True).start()
+        if waiting:
+            try:
+                print("拍完这张就收工，再按一次马上走", flush=True)
+            except OSError:                                                   # nobody is reading
+                pass
+    if WINDOWS:
+        asked = []
+
+        @ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_uint32)
+        def handler(kind):
+            if kind or asked:                                                 # not Ctrl+C, or not the first
+                return 0
+            asked.append(1)
+            first()
+            return 1
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, 1)
+        return handler
+    out, into = os.pipe()                                                     # the main thread is away in the system's event loop, so
+    os.set_blocking(into, False)                                              # the signal is passed on through a pipe
+    signal.signal(signal.SIGINT, lambda *_: None)
+    signal.set_wakeup_fd(into, warn_on_full_buffer=False)
+
+    def wait():
+        os.read(out, 1)
+        first()
+        os.read(out, 1)
+        os._exit(1)
+    threading.Thread(target=wait, daemon=True).start()
 
 
 def listen(act):
     """Call act(1) on Ctrl+Shift+3 and act(2) on Ctrl+Shift+4, for as long as the program runs."""
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    taken = "%s%d 被别的程序占了"
     if WINDOWS:
         from ctypes import wintypes
-        u, m = ctypes.windll.user32, wintypes.MSG()
+        u, m, got = ctypes.windll.user32, wintypes.MSG(), 0
         for i, key in ((1, 0x33), (2, 0x34)):
-            if not u.RegisterHotKey(None, i, 0x4006, key):
-                print("Ctrl+Shift+%d 被别的程序占了" % (i + 2))
+            if u.RegisterHotKey(None, i, 0x4006, key):
+                got += 1
+            else:
+                print(taken % ("Ctrl+Shift+", i + 2), flush=True)
+        if not got:
+            sys.exit(1)
         while u.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
             if m.message == 0x312:
                 act(m.wParam)
@@ -822,41 +997,53 @@ def listen(act):
     def pressed(_, event, __):
         key = Pair()
         c.GetEventParameter(event, code(b"----"), code(b"hkid"), None, ctypes.sizeof(key), None, ctypes.byref(key))
-        act(key.b)
+        if key.b in (1, 2):
+            act(key.b)
         return 0
-    target = c.GetApplicationEventTarget()
+    target, got = c.GetApplicationEventTarget(), 0
     c.InstallEventHandler(target, pressed, 1, ctypes.byref(Pair(code(b"keyb"), 5)), None, None)
     for i, key in ((1, 20), (2, 21)):
         if c.RegisterEventHotKey(key, 0x1000 | 0x200, Pair(code(b"GUFA"), i), target, 1, ctypes.byref(P())):
-            print("⌃⇧%d 被别的程序占了" % (i + 2))
+            print(taken % ("⌃⇧", i + 2), flush=True)
+        else:
+            got += 1
+    if not got:
+        sys.exit(1)
     c.RunApplicationEventLoop()
 
 
 def main():
     if WINDOWS:
-        ctypes.windll.user32.SetProcessDPIAware()
+        u = ctypes.windll.user32
+        try:                                                                  # every display with its own scaling, from Windows 10 1703
+            u.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+            if not u.SetProcessDpiAwarenessContext(-4):
+                u.SetProcessDPIAware()
+        except AttributeError:
+            u.SetProcessDPIAware()
         for f in (sys.stdout, sys.stderr):
-            f.reconfigure(encoding="utf-8")
+            if hasattr(f, "reconfigure"):
+                f.reconfigure(encoding="utf-8")
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("picture", nargs="?", metavar="图片", help="已有的截图；不给就等快捷键")
-    p.add_argument("-o", metavar="照片", help="存到哪里，默认放在原图旁边")
+    p.add_argument("-o", metavar="照片", help="存到哪里，总是 JPEG；默认放在原图旁边，现拍的放在“图片/古法截屏”")
     p.add_argument("-s", dest="style", choices=STYLES, default="稳拍", help="手法")
     p.add_argument("-d", dest="device", choices=["笔记本", "显示器"], help="默认随机")
     p.add_argument("--thumb", action="store_true", help="手指入镜")
     part = p.add_mutually_exclusive_group()
     part.add_argument("--full", action="store_true", help="马上拍整屏；带图片时表示它是整屏")
     part.add_argument("--area", action="store_true", help="马上拍一块；带图片时表示它只是一块")
-    p.add_argument("--seed", type=lambda v: abs(int(v)), help="同一个数拍出同一张")
+    p.add_argument("--seed", type=lambda v: abs(int(v)), help="同一张截图、同一个数，拍出来一样")
     o = p.parse_args()
     if o.picture:
         try:
             with Image.open(o.picture) as im:
                 photo, _ = shoot(im, o.style, o.device, o.thumb, o.seed, True if o.full else False if o.area else None)
-            out = Path(o.o).with_suffix(".jpg") if o.o else Path(o.picture).with_name(Path(o.picture).stem + "-古法.jpg")
-            out.write_bytes(jpeg(photo))
+            path = Path(o.o).with_suffix(".jpg") if o.o else Path(o.picture).with_name(Path(o.picture).stem + "-古法.jpg")
+            path = save(photo, path)
         except (OSError, Image.DecompressionBombError) as e:
             sys.exit("读写不了：%s" % e)
-        return print(out)
+        return print(path)
     busy = threading.Lock()
 
     def act(which):
@@ -873,13 +1060,14 @@ def main():
         threading.Thread(target=work, daemon=True).start()
     if o.full or o.area:
         try:
-            return take(o.area, o)
+            sys.exit(0 if take(o.area, o) else 1)
         except (OSError, RuntimeError) as e:
             sys.exit(str(e))
     if not (MAC or WINDOWS):
         p.error("Linux 上没有快捷键，请给一张图片")
     key = "⌃⇧" if MAC else "Ctrl+Shift+"
     print("%s3 拍整屏   %s4 拍一块   Ctrl+C 收工" % (key, key), flush=True)
+    keep = on_leave(busy)                                                     # noqa: F841, Windows calls it later
     listen(act)
 
 
