@@ -9,6 +9,7 @@ import ctypes
 import io
 import math
 import os
+import plistlib
 import signal
 import subprocess
 import sys
@@ -901,9 +902,9 @@ def save(photo, path):
     return path
 
 
-def take(area, options):
-    """Returns whether there is a photo."""
-    im = grab(area)
+def take(area, options, im=None):
+    """Returns whether there is a photo. im: a screenshot somebody else took."""
+    im = im or grab(area)
     if im is None:
         print("没拍", flush=True)
         return False
@@ -964,6 +965,46 @@ def on_leave(busy):
     threading.Thread(target=wait, daemon=True).start()
 
 
+def mark(path, name):
+    """What macOS noted down about a screenshot it saved, or None."""
+    get = ctypes.CDLL(None).getxattr
+    get.restype = ctypes.c_ssize_t
+    get.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
+    data = ctypes.create_string_buffer(1024)
+    n = get(os.fsencode(path), b"com.apple.metadata:" + name, data, len(data), 0, 0)
+    try:
+        return plistlib.loads(data.raw[:n]) if n > 0 else None
+    except (plistlib.InvalidFileException, ValueError):
+        return None
+
+
+def screenshots():
+    """The folder macOS saves its own screenshots in."""
+    said = subprocess.run(["defaults", "read", "com.apple.screencapture", "location"], capture_output=True, text=True, check=False)
+    folder = Path(said.stdout.strip() or "~/Desktop").expanduser()
+    return folder if folder.is_dir() else Path.home() / "Desktop"
+
+
+def watch(folder, found):
+    """Call found(path, area) for every screenshot macOS puts in the folder from now on."""
+    since, seen = time.time(), set()
+    while True:
+        try:
+            with os.scandir(folder) as files:
+                new = [(f.stat().st_birthtime, f.inode(), f.path) for f in files if f.name[0] != "." and f.is_file()]
+        except FileNotFoundError:                                             # one went away as we looked
+            new = []
+        except OSError as e:
+            return print("看不了 %s（%s），⌘⇧3、⌘⇧4 不会出照片" % (folder, e.strerror), flush=True)
+        for born, inode, path in sorted(new):
+            if born >= since and not seen & {inode, path} and mark(path, b"kMDItemIsScreenCapture"):
+                seen |= {inode, path}                                         # saved again after an edit it is a new file, or renamed, a new path
+                time.sleep(.2)                                                # the other marks may still be on their way
+                if not path.lower().endswith(".mov"):                         # a recording carries the mark as well
+                    found(path, mark(path, b"kMDItemScreenCaptureType") != "display")
+        time.sleep(.3)
+
+
 def listen(act):
     """Call act(1) on Ctrl+Shift+3 and act(2) on Ctrl+Shift+4, for as long as the program runs."""
     taken = "%s%d 被别的程序占了"
@@ -1000,15 +1041,11 @@ def listen(act):
         if key.b in (1, 2):
             act(key.b)
         return 0
-    target, got = c.GetApplicationEventTarget(), 0
+    target = c.GetApplicationEventTarget()
     c.InstallEventHandler(target, pressed, 1, ctypes.byref(Pair(code(b"keyb"), 5)), None, None)
     for i, key in ((1, 20), (2, 21)):
         if c.RegisterEventHotKey(key, 0x1000 | 0x200, Pair(code(b"GUFA"), i), target, 1, ctypes.byref(P())):
-            print(taken % ("⌃⇧", i + 2), flush=True)
-        else:
-            got += 1
-    if not got:
-        sys.exit(1)
+            print(taken % ("Control+Shift+", i + 2), flush=True)
     c.RunApplicationEventLoop()
 
 
@@ -1065,8 +1102,20 @@ def main():
             sys.exit(str(e))
     if not (MAC or WINDOWS):
         p.error("Linux 上没有快捷键，请给一张图片")
-    key = "⌃⇧" if MAC else "Ctrl+Shift+"
-    print("%s3 拍整屏   %s4 拍一块   Ctrl+C 收工" % (key, key), flush=True)
+
+    def found(path, area):
+        with busy:
+            try:
+                with Image.open(path) as im:
+                    im.load()
+                take(area, o, im)
+            except Exception as e:
+                print("没拍成：%s" % e, flush=True)
+    if MAC:
+        print("⌘⇧3 或 Control+Shift+3 拍整屏   ⌘⇧4 或 Control+Shift+4 拍一块   Control+C 收工", flush=True)
+        threading.Thread(target=watch, args=(screenshots(), found), daemon=True).start()
+    else:
+        print("Ctrl+Shift+3 拍整屏   Ctrl+Shift+4 拍一块   Ctrl+C 收工", flush=True)
     keep = on_leave(busy)                                                     # noqa: F841, Windows calls it later
     listen(act)
 
