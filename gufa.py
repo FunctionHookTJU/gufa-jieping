@@ -781,14 +781,6 @@ def grab(area):
             raise RuntimeError("没有录屏权限。到“系统设置 → 隐私与安全性 → 录屏与系统录音”里允许你用的终端，再重开终端")
         with tempfile.TemporaryDirectory() as d:
             f = Path(d, "s.png")
-            if area:
-                cg.CGEventSourceFlagsState.restype = ctypes.c_uint64
-                for _ in range(300):
-                    if not cg.CGEventSourceFlagsState(0) & 0x40000:           # with Control held it would go to the clipboard instead
-                        break
-                    time.sleep(.03)
-                else:
-                    raise RuntimeError("Control 一直按着")
             subprocess.run(["screencapture", *(["-i", "-o"] if area else ["-C", *under_mouse(cg)]), str(f)], check=False)
             if not f.exists():
                 return None
@@ -952,7 +944,7 @@ def on_leave(busy):
         signal.signal(signal.SIGINT, signal.SIG_DFL)
         ctypes.windll.kernel32.SetConsoleCtrlHandler(handler, 1)
         return handler
-    out, into = os.pipe()                                                     # the main thread is away in the system's event loop, so
+    out, into = os.pipe()                                                     # the main thread may be busy with a photo, so
     os.set_blocking(into, False)                                              # the signal is passed on through a pipe
     signal.signal(signal.SIGINT, lambda *_: None)
     signal.set_wakeup_fd(into, warn_on_full_buffer=False)
@@ -995,7 +987,7 @@ def watch(folder, found):
         except FileNotFoundError:                                             # one went away as we looked
             new = []
         except OSError as e:
-            return print("看不了 %s（%s），⌘⇧3、⌘⇧4 不会出照片" % (folder, e.strerror), flush=True)
+            raise RuntimeError("看不了 %s（%s）。到“系统设置 → 隐私与安全性 → 文件与文件夹”里允许你用的终端" % (folder, e.strerror))
         for born, inode, path in sorted(new):
             if born >= since and not seen & {inode, path} and mark(path, b"kMDItemIsScreenCapture"):
                 seen |= {inode, path}                                         # saved again after an edit it is a new file, or renamed, a new path
@@ -1006,47 +998,19 @@ def watch(folder, found):
 
 
 def listen(act):
-    """Call act(1) on Ctrl+Shift+3 and act(2) on Ctrl+Shift+4, for as long as the program runs."""
-    taken = "%s%d 被别的程序占了"
-    if WINDOWS:
-        from ctypes import wintypes
-        u, m, got = ctypes.windll.user32, wintypes.MSG(), 0
-        for i, key in ((1, 0x33), (2, 0x34)):
-            if u.RegisterHotKey(None, i, 0x4006, key):
-                got += 1
-            else:
-                print(taken % ("Ctrl+Shift+", i + 2), flush=True)
-        if not got:
-            sys.exit(1)
-        while u.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
-            if m.message == 0x312:
-                act(m.wParam)
-        return
-    c = ctypes.CDLL("/System/Library/Frameworks/Carbon.framework/Carbon")
-    P, U = ctypes.c_void_p, ctypes.c_uint32
-
-    class Pair(ctypes.Structure):
-        _fields_ = [("a", U), ("b", U)]
-    call = ctypes.CFUNCTYPE(ctypes.c_int32, P, P, P)
-    c.GetApplicationEventTarget.restype = P
-    c.InstallEventHandler.argtypes = [P, call, ctypes.c_ulong, ctypes.POINTER(Pair), P, P]
-    c.RegisterEventHotKey.argtypes = [U, U, Pair, P, U, ctypes.POINTER(P)]
-    c.GetEventParameter.argtypes = [P, U, U, P, ctypes.c_ulong, P, P]
-    code = lambda s: int.from_bytes(s, "big")
-
-    @call
-    def pressed(_, event, __):
-        key = Pair()
-        c.GetEventParameter(event, code(b"----"), code(b"hkid"), None, ctypes.sizeof(key), None, ctypes.byref(key))
-        if key.b in (1, 2):
-            act(key.b)
-        return 0
-    target = c.GetApplicationEventTarget()
-    c.InstallEventHandler(target, pressed, 1, ctypes.byref(Pair(code(b"keyb"), 5)), None, None)
-    for i, key in ((1, 20), (2, 21)):
-        if c.RegisterEventHotKey(key, 0x1000 | 0x200, Pair(code(b"GUFA"), i), target, 1, ctypes.byref(P())):
-            print(taken % ("Control+Shift+", i + 2), flush=True)
-    c.RunApplicationEventLoop()
+    """Windows: call act(1) on Ctrl+Shift+3 and act(2) on Ctrl+Shift+4, for as long as the program runs."""
+    from ctypes import wintypes
+    u, m, got = ctypes.windll.user32, wintypes.MSG(), 0
+    for i, key in ((1, 0x33), (2, 0x34)):
+        if u.RegisterHotKey(None, i, 0x4006, key):
+            got += 1
+        else:
+            print("Ctrl+Shift+%d 被别的程序占了" % (i + 2), flush=True)
+    if not got:
+        sys.exit(1)
+    while u.GetMessageW(ctypes.byref(m), None, 0, 0) > 0:
+        if m.message == 0x312:
+            act(m.wParam)
 
 
 def main():
@@ -1111,12 +1075,14 @@ def main():
                 take(area, o, im)
             except Exception as e:
                 print("没拍成：%s" % e, flush=True)
-    if MAC:
-        print("⌘⇧3 或 Control+Shift+3 拍整屏   ⌘⇧4 或 Control+Shift+4 拍一块   Control+C 收工", flush=True)
-        threading.Thread(target=watch, args=(screenshots(), found), daemon=True).start()
-    else:
-        print("Ctrl+Shift+3 拍整屏   Ctrl+Shift+4 拍一块   Ctrl+C 收工", flush=True)
+    key = "⌘⇧" if MAC else "Ctrl+Shift+"
+    print("%s3 拍整屏   %s4 拍一块   Ctrl+C 收工" % (key, key), flush=True)
     keep = on_leave(busy)                                                     # noqa: F841, Windows calls it later
+    if MAC:
+        try:
+            watch(screenshots(), found)
+        except RuntimeError as e:
+            sys.exit(str(e))
     listen(act)
 
 
